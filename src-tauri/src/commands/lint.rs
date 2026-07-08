@@ -1,3 +1,10 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use serde::Serialize;
+use walkdir::WalkDir;
+
 const BROKEN_LINK_SUGGESTION_MIN_SCORE: f64 = 0.74;
 const RELATED_PAGE_SUGGESTION_MIN_SCORE: f64 = 0.08;
 const SAME_FOLDER_SCORE_BONUS: f64 = 0.08;
@@ -237,6 +244,208 @@ fn tokenize_for_suggestion(text: &str) -> std::collections::HashSet<String> {
     tokens
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LintResult {
+    pub r#type: &'static str,
+    pub severity: &'static str,
+    pub page: String,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broken_target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_source: Option<String>,
+}
+
+struct PageData {
+    short_name: String,
+    slug: String,
+    title: String,
+    outlinks: Vec<String>,
+    tokens: HashSet<String>,
+}
+
+enum SuggestDirection {
+    Source,
+    Target,
+}
+
+fn first_segment(path: &str) -> &str {
+    path.split('/').next().unwrap_or(path)
+}
+
+fn suggest_broken_target(pages: &[PageData], target: &str) -> Option<usize> {
+    let mut best: Option<(usize, f64)> = None;
+    for (i, candidate) in pages.iter().enumerate() {
+        let score = string_similarity(target, &candidate.slug)
+            .max(string_similarity(target, &candidate.short_name))
+            .max(string_similarity(target, &candidate.title));
+        if score > best.map(|(_, s)| s).unwrap_or(0.0) {
+            best = Some((i, score));
+        }
+    }
+    best.filter(|(_, score)| *score >= BROKEN_LINK_SUGGESTION_MIN_SCORE)
+        .map(|(i, _)| i)
+}
+
+fn suggest_related_page(
+    pages: &[PageData],
+    page_idx: usize,
+    direction: SuggestDirection,
+) -> Option<usize> {
+    let page = &pages[page_idx];
+    let existing_outlinks: HashSet<String> =
+        page.outlinks.iter().map(|l| normalize_link_target(l)).collect();
+    let mut best: Option<(usize, f64)> = None;
+    for (i, candidate) in pages.iter().enumerate() {
+        if i == page_idx || candidate.short_name == page.short_name {
+            continue;
+        }
+        if matches!(direction, SuggestDirection::Target) {
+            let candidate_keys = [
+                normalize_link_target(&candidate.slug),
+                normalize_link_target(&candidate.short_name),
+                normalize_link_target(&strip_suffix_ignore_case(
+                    &get_file_name(&candidate.short_name),
+                    ".md",
+                ).to_string()),
+            ];
+            if candidate_keys.iter().any(|k| existing_outlinks.contains(k)) {
+                continue;
+            }
+        }
+        let mut overlap = 0.0;
+        for token in &page.tokens {
+            if candidate.tokens.contains(token) {
+                overlap += if token.chars().count() > 1 { 1.0 } else { SINGLE_CJK_TOKEN_WEIGHT };
+            }
+        }
+        if overlap == 0.0 {
+            continue;
+        }
+        let folder_bonus = if first_segment(&page.short_name) == first_segment(&candidate.short_name) {
+            SAME_FOLDER_SCORE_BONUS
+        } else {
+            0.0
+        };
+        let denom = ((page.tokens.len().max(1)) as f64 * (candidate.tokens.len().max(1)) as f64).sqrt();
+        let score = overlap / denom + folder_bonus;
+        if score > best.map(|(_, s)| s).unwrap_or(0.0) {
+            best = Some((i, score));
+        }
+    }
+    best.filter(|(_, score)| *score >= RELATED_PAGE_SUGGESTION_MIN_SCORE)
+        .map(|(i, _)| i)
+}
+
+pub fn run_structural_lint(project_path: &str) -> Vec<LintResult> {
+    let root = normalize_path(project_path);
+    let wiki_root = format!("{root}/wiki");
+    if !Path::new(&wiki_root).is_dir() {
+        return Vec::new();
+    }
+
+    let mut pages: Vec<PageData> = Vec::new();
+    for entry in WalkDir::new(&wiki_root).into_iter().filter_map(Result::ok) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("md") {
+            continue;
+        }
+        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if file_name == "index.md" || file_name == "log.md" {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        let short_name = get_relative_path(&normalize_path(&path.to_string_lossy()), &wiki_root);
+        let slug = relative_to_slug(&short_name);
+        let title = extract_title(&content, &short_name);
+        let outlinks = extract_wikilinks(&content);
+        let slug_name = get_file_name(&slug);
+        let window: String = content.chars().take(SUGGESTION_TOKEN_WINDOW).collect();
+        let tokens = tokenize_for_suggestion(&format!("{title}\n{slug_name}\n{window}"));
+        pages.push(PageData { short_name, slug, title, outlinks, tokens });
+    }
+
+    let mut slug_map: HashMap<String, usize> = HashMap::new();
+    for (i, p) in pages.iter().enumerate() {
+        slug_map.insert(p.slug.to_lowercase(), i);
+        slug_map.insert(get_file_name(&p.slug).to_lowercase(), i);
+    }
+
+    let mut inbound_counts: HashMap<String, usize> = HashMap::new();
+    for p in &pages {
+        for link in &p.outlinks {
+            let lookup = link.to_lowercase();
+            let target = if let Some(&idx) = slug_map.get(&lookup) {
+                relative_to_slug(&pages[idx].short_name).to_lowercase()
+            } else {
+                lookup
+            };
+            *inbound_counts.entry(target).or_insert(0) += 1;
+        }
+    }
+
+    let mut results = Vec::new();
+    for (i, p) in pages.iter().enumerate() {
+        let inbound = inbound_counts.get(&p.slug.to_lowercase()).copied().unwrap_or(0);
+        if inbound == 0 {
+            let suggested_source = suggest_related_page(&pages, i, SuggestDirection::Source)
+                .map(|j| pages[j].short_name.clone());
+            results.push(LintResult {
+                r#type: "orphan",
+                severity: "info",
+                page: p.short_name.clone(),
+                detail: "No other pages link to this page.".to_string(),
+                broken_target: None,
+                suggested_target: None,
+                suggested_source,
+            });
+        }
+
+        if p.outlinks.is_empty() {
+            let suggested_target = suggest_related_page(&pages, i, SuggestDirection::Target)
+                .map(|j| pages[j].short_name.clone());
+            results.push(LintResult {
+                r#type: "no-outlinks",
+                severity: "info",
+                page: p.short_name.clone(),
+                detail: "This page has no [[wikilink]] references to other pages.".to_string(),
+                broken_target: None,
+                suggested_target,
+                suggested_source: None,
+            });
+        }
+
+        for link in &p.outlinks {
+            let lookup = link.to_lowercase();
+            let basename = strip_suffix_ignore_case(&get_file_name(link), ".md").to_lowercase();
+            let exists = slug_map.contains_key(&lookup) || slug_map.contains_key(&basename);
+            if !exists {
+                let suggested_target =
+                    suggest_broken_target(&pages, link).map(|j| pages[j].short_name.clone());
+                results.push(LintResult {
+                    r#type: "broken-link",
+                    severity: "warning",
+                    page: p.short_name.clone(),
+                    detail: format!("Broken link: [[{link}]] — target page not found."),
+                    broken_target: Some(link.clone()),
+                    suggested_target,
+                    suggested_source: None,
+                });
+            }
+        }
+    }
+
+    results
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,5 +581,108 @@ mod tests {
         assert!(tokens.contains("力"));
         assert!(tokens.contains("机"));
         assert!(tokens.contains("制"));
+    }
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_wiki_dir(name: &str) -> std::path::PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("llm-wiki-lint-test-{name}-{nanos}-{seq}"));
+        std::fs::create_dir_all(dir.join("wiki")).unwrap();
+        dir
+    }
+
+    fn write_page(project_dir: &std::path::Path, rel_path: &str, content: &str) {
+        let full = project_dir.join("wiki").join(rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(full, content).unwrap();
+    }
+
+    #[test]
+    fn structural_lint_suggests_closest_page_for_broken_wikilink() {
+        let dir = temp_wiki_dir("broken-link");
+        write_page(&dir, "transformer.md", "---\ntitle: Transformer\n---\n# Transformer\nAttention model.");
+        write_page(&dir, "attention.md", "# Attention\nSee [[transfomer]] for the architecture.");
+
+        let results = run_structural_lint(dir.to_str().unwrap());
+        let broken = results.iter().find(|r| r.r#type == "broken-link").unwrap();
+
+        assert_eq!(broken.page, "attention.md");
+        assert_eq!(broken.broken_target.as_deref(), Some("transfomer"));
+        assert_eq!(broken.suggested_target.as_deref(), Some("transformer.md"));
+    }
+
+    #[test]
+    fn structural_lint_suggests_related_pages_for_orphan_and_no_outlinks() {
+        let dir = temp_wiki_dir("orphan-suggestions");
+        write_page(&dir, "rag.md", "# RAG\nRetrieval augmented generation uses vector search.");
+        write_page(&dir, "vector-search.md", "# Vector Search\nVector search retrieval finds related chunks.");
+
+        let results = run_structural_lint(dir.to_str().unwrap());
+        let no_outlinks = results.iter().find(|r| r.r#type == "no-outlinks" && r.page == "rag.md").unwrap();
+        let orphan = results.iter().find(|r| r.r#type == "orphan" && r.page == "rag.md").unwrap();
+
+        assert_eq!(no_outlinks.suggested_target.as_deref(), Some("vector-search.md"));
+        assert_eq!(orphan.suggested_source.as_deref(), Some("vector-search.md"));
+    }
+
+    #[test]
+    fn structural_lint_does_not_suggest_when_no_related_page_exists() {
+        let dir = temp_wiki_dir("no-suggestion");
+        write_page(&dir, "alpha.md", "# Alpha\nAardvark apricot.");
+        write_page(&dir, "beta.md", "# Beta\nZeppelin zircon.");
+
+        let results = run_structural_lint(dir.to_str().unwrap());
+        let orphan = results.iter().find(|r| r.r#type == "orphan" && r.page == "alpha.md").unwrap();
+
+        assert!(orphan.suggested_source.is_none());
+        assert!(orphan.suggested_target.is_none());
+    }
+
+    #[test]
+    fn structural_lint_does_not_suggest_same_folder_pages_without_shared_terms() {
+        let dir = temp_wiki_dir("same-folder");
+        write_page(&dir, "concepts/alpha.md", "# Alpha\nAardvark apricot.");
+        write_page(&dir, "concepts/beta.md", "# Beta\nZeppelin zircon.");
+
+        let results = run_structural_lint(dir.to_str().unwrap());
+        let orphan = results
+            .iter()
+            .find(|r| r.r#type == "orphan" && r.page == "concepts/alpha.md")
+            .unwrap();
+
+        assert!(orphan.suggested_source.is_none());
+    }
+
+    #[test]
+    fn structural_lint_does_not_suggest_short_unrelated_typo_targets() {
+        let dir = temp_wiki_dir("short-typo");
+        write_page(&dir, "bat.md", "# Bat\nFlying mammal.");
+        write_page(&dir, "note.md", "# Note\nSee [[cat]].");
+
+        let results = run_structural_lint(dir.to_str().unwrap());
+        let broken = results
+            .iter()
+            .find(|r| r.r#type == "broken-link" && r.broken_target.as_deref() == Some("cat"));
+
+        assert!(broken.unwrap().suggested_target.is_none());
+    }
+
+    #[test]
+    fn structural_lint_returns_empty_when_wiki_dir_is_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "llm-wiki-lint-test-missing-wiki-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap(); // project dir exists, but no wiki/ subdir
+
+        let results = run_structural_lint(dir.to_str().unwrap());
+
+        assert!(results.is_empty());
     }
 }
