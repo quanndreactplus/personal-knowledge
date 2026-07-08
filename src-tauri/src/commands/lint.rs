@@ -43,6 +43,96 @@ fn strip_suffix_ignore_case<'a>(value: &'a str, suffix: &str) -> &'a str {
     }
 }
 
+fn normalize_link_target(target: &str) -> String {
+    let normalized = normalize_path(target);
+    // `.get(..5)` returns None instead of panicking when byte offset 5 isn't a
+    // char boundary (e.g. a non-ASCII character straddles it) — this file's
+    // CJK-aware tokenizer means non-ASCII wikilink targets are realistic input.
+    let without_wiki_prefix = match normalized.get(..5) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("wiki/") => &normalized[5..],
+        _ => normalized.as_str(),
+    };
+    strip_suffix_ignore_case(without_wiki_prefix, ".md")
+        .trim()
+        .to_lowercase()
+}
+
+fn extract_wikilinks(content: &str) -> Vec<String> {
+    // Ports the TS regex `/\[\[([^\]|]+?)(?:\|[^\]]+?)?\]\]/g`: both the
+    // target and the label exclude `]` entirely, so a lone `]` before the
+    // closing `]]` invalidates the match rather than being swallowed into it.
+    let chars: Vec<char> = content.chars().collect();
+    let mut links = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '[' && i + 1 < chars.len() && chars[i + 1] == '[' {
+            let mut j = i + 2;
+            let mut inner = String::new();
+            let mut closed = false;
+            let mut valid = true;
+            while j < chars.len() {
+                if chars[j] == ']' {
+                    if j + 1 < chars.len() && chars[j + 1] == ']' {
+                        closed = true;
+                    } else {
+                        valid = false;
+                    }
+                    break;
+                }
+                inner.push(chars[j]);
+                j += 1;
+            }
+            if closed && valid {
+                let target = inner.split('|').next().unwrap_or("").trim();
+                if !target.is_empty() {
+                    links.push(target.to_string());
+                }
+                i = j + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    links
+}
+
+fn extract_frontmatter_title(content: &str) -> Option<String> {
+    let body = content.strip_prefix("---")?;
+    let newline_idx = body.find('\n')?;
+    if !body[..newline_idx].trim().is_empty() {
+        return None;
+    }
+    let rest = &body[newline_idx + 1..];
+    let end_idx = rest.find("\n---")?;
+    let frontmatter = &rest[..end_idx];
+    for line in frontmatter.lines() {
+        if let Some(value) = line.trim_start().strip_prefix("title:") {
+            let trimmed = value.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_title(content: &str, fallback_path: &str) -> String {
+    if let Some(title) = extract_frontmatter_title(content) {
+        return title;
+    }
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("# ") {
+            let heading = rest.trim();
+            if !heading.is_empty() {
+                return heading.to_string();
+            }
+        }
+    }
+    let name = get_file_name(fallback_path);
+    let without_ext = strip_suffix_ignore_case(&name, ".md");
+    without_ext.replace(['-', '_'], " ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,5 +162,57 @@ mod tests {
     fn relative_to_slug_strips_md_extension() {
         assert_eq!(relative_to_slug("entities/foo.md"), "entities/foo");
         assert_eq!(relative_to_slug("entities/foo"), "entities/foo");
+    }
+
+    #[test]
+    fn normalize_link_target_strips_prefix_suffix_and_case() {
+        assert_eq!(normalize_link_target("Wiki/Entities/Foo.MD"), "entities/foo");
+        assert_eq!(normalize_link_target("entities/foo"), "entities/foo");
+        assert_eq!(normalize_link_target("  Foo  "), "foo");
+    }
+
+    #[test]
+    fn extract_wikilinks_parses_targets_and_ignores_labels() {
+        let content = "See [[transformer]] and [[Attention Mechanism|attention]].";
+        assert_eq!(
+            extract_wikilinks(content),
+            vec!["transformer".to_string(), "Attention Mechanism".to_string()]
+        );
+    }
+
+    #[test]
+    fn extract_wikilinks_returns_empty_for_no_links() {
+        assert!(extract_wikilinks("Plain text, no links here.").is_empty());
+    }
+
+    #[test]
+    fn extract_wikilinks_rejects_stray_closing_bracket_in_target() {
+        // Mirrors the TS regex `/\[\[([^\]|]+?)(?:\|[^\]]+?)?\]\]/g`, whose
+        // char class excludes `]` from the target — a lone `]` before the
+        // closing `]]` means this isn't a well-formed wikilink at all.
+        assert!(extract_wikilinks("[[foo]bar]]").is_empty());
+    }
+
+    #[test]
+    fn extract_wikilinks_rejects_stray_closing_bracket_in_label() {
+        assert!(extract_wikilinks("[[a|b]c]]").is_empty());
+    }
+
+    #[test]
+    fn extract_title_prefers_frontmatter_title() {
+        let content = "---\ntitle: Transformer\n---\n# Ignored Heading\nBody.";
+        assert_eq!(extract_title(content, "transformer.md"), "Transformer");
+    }
+
+    #[test]
+    fn extract_title_falls_back_to_heading() {
+        let content = "# Attention Mechanism\nBody text.";
+        assert_eq!(extract_title(content, "attention.md"), "Attention Mechanism");
+    }
+
+    #[test]
+    fn extract_title_falls_back_to_file_name() {
+        let content = "No frontmatter, no heading.";
+        assert_eq!(extract_title(content, "my-page_name.md"), "my page name");
     }
 }
