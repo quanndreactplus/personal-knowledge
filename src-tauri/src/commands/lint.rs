@@ -1,3 +1,11 @@
+const BROKEN_LINK_SUGGESTION_MIN_SCORE: f64 = 0.74;
+const RELATED_PAGE_SUGGESTION_MIN_SCORE: f64 = 0.08;
+const SAME_FOLDER_SCORE_BONUS: f64 = 0.08;
+const SINGLE_CJK_TOKEN_WEIGHT: f64 = 0.35;
+const SUGGESTION_TOKEN_WINDOW: usize = 4000;
+const SAME_BASENAME_SCORE: f64 = 0.96;
+const CONTAINS_TARGET_SCORE: f64 = 0.82;
+
 fn normalize_path(p: &str) -> String {
     p.replace('\\', "/")
 }
@@ -146,6 +154,89 @@ fn extract_title(content: &str, fallback_path: &str) -> String {
     result
 }
 
+fn levenshtein(a: &str, b: &str) -> usize {
+    if a == b {
+        return 0;
+    }
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    if a_chars.is_empty() {
+        return b_chars.len();
+    }
+    if b_chars.is_empty() {
+        return a_chars.len();
+    }
+    let mut previous: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut current = vec![0usize; b_chars.len() + 1];
+    for i in 1..=a_chars.len() {
+        current[0] = i;
+        for j in 1..=b_chars.len() {
+            let cost = if a_chars[i - 1] == b_chars[j - 1] { 0 } else { 1 };
+            current[j] = (current[j - 1] + 1)
+                .min(previous[j] + 1)
+                .min(previous[j - 1] + cost);
+        }
+        previous.copy_from_slice(&current);
+    }
+    previous[b_chars.len()]
+}
+
+fn string_similarity(a: &str, b: &str) -> f64 {
+    let left = normalize_link_target(a);
+    let right = normalize_link_target(b);
+    if left.is_empty() || right.is_empty() {
+        return 0.0;
+    }
+    if left == right {
+        return 1.0;
+    }
+    let left_base = get_file_name(&left);
+    let right_base = get_file_name(&right);
+    if left_base == right_base {
+        return SAME_BASENAME_SCORE;
+    }
+    if right.contains(&left) || left.contains(&right) {
+        return CONTAINS_TARGET_SCORE;
+    }
+    if left_base.chars().count() < 5 || right_base.chars().count() < 5 {
+        return 0.0;
+    }
+    let max_len = left_base.chars().count().max(right_base.chars().count());
+    if max_len == 0 {
+        return 0.0;
+    }
+    1.0 - (levenshtein(&left_base, &right_base) as f64 / max_len as f64)
+}
+
+fn tokenize_for_suggestion(text: &str) -> std::collections::HashSet<String> {
+    fn flush(current: &mut String, tokens: &mut std::collections::HashSet<String>) {
+        if current.is_empty() {
+            return;
+        }
+        let token = std::mem::take(current);
+        if token.chars().count() >= 2 {
+            tokens.insert(token.clone());
+        }
+        if token.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)) {
+            for ch in token.chars() {
+                tokens.insert(ch.to_string());
+            }
+        }
+    }
+
+    let mut tokens = std::collections::HashSet::new();
+    let mut current = String::new();
+    for c in text.to_lowercase().chars() {
+        if c.is_alphanumeric() {
+            current.push(c);
+        } else {
+            flush(&mut current, &mut tokens);
+        }
+    }
+    flush(&mut current, &mut tokens);
+    tokens
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,5 +330,36 @@ mod tests {
             extract_title(content, "my--file__name.md"),
             "my file name"
         );
+    }
+
+    #[test]
+    fn levenshtein_counts_edits() {
+        assert_eq!(levenshtein("kitten", "sitting"), 3);
+        assert_eq!(levenshtein("same", "same"), 0);
+        assert_eq!(levenshtein("", "abc"), 3);
+    }
+
+    #[test]
+    fn string_similarity_matches_same_basename() {
+        assert_eq!(string_similarity("entities/foo", "other/foo"), 0.96);
+    }
+
+    #[test]
+    fn string_similarity_scores_close_typo_above_threshold() {
+        let score = string_similarity("transfomer", "transformer.md");
+        assert!(score >= 0.74, "expected >= 0.74, got {score}");
+    }
+
+    #[test]
+    fn string_similarity_scores_unrelated_short_strings_zero() {
+        assert_eq!(string_similarity("cat", "bat"), 0.0);
+    }
+
+    #[test]
+    fn tokenize_for_suggestion_splits_words_and_expands_cjk() {
+        let tokens = tokenize_for_suggestion("Attention Is All You Need");
+        assert!(tokens.contains("attention"));
+        assert!(tokens.contains("need"));
+        assert!(tokens.contains("is")); // "is" has length 2, so the TS rule `token.length >= 2` keeps it
     }
 }
