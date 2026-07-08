@@ -69,20 +69,17 @@ fn extract_wikilinks(content: &str) -> Vec<String> {
             let mut j = i + 2;
             let mut inner = String::new();
             let mut closed = false;
-            let mut valid = true;
             while j < chars.len() {
                 if chars[j] == ']' {
                     if j + 1 < chars.len() && chars[j + 1] == ']' {
                         closed = true;
-                    } else {
-                        valid = false;
                     }
                     break;
                 }
                 inner.push(chars[j]);
                 j += 1;
             }
-            if closed && valid {
+            if closed {
                 let target = inner.split('|').next().unwrap_or("").trim();
                 if !target.is_empty() {
                     links.push(target.to_string());
@@ -130,7 +127,23 @@ fn extract_title(content: &str, fallback_path: &str) -> String {
     }
     let name = get_file_name(fallback_path);
     let without_ext = strip_suffix_ignore_case(&name, ".md");
-    without_ext.replace(['-', '_'], " ")
+    // Ports the TS regex `/[-_]+/g`, which collapses runs of consecutive
+    // separators into a single space rather than replacing each one
+    // individually (which would leave double spaces for runs like `--`).
+    let mut result = String::with_capacity(without_ext.len());
+    let mut last_was_sep = false;
+    for c in without_ext.chars() {
+        if c == '-' || c == '_' {
+            if !last_was_sep {
+                result.push(' ');
+            }
+            last_was_sep = true;
+        } else {
+            result.push(c);
+            last_was_sep = false;
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -214,5 +227,17 @@ mod tests {
     fn extract_title_falls_back_to_file_name() {
         let content = "No frontmatter, no heading.";
         assert_eq!(extract_title(content, "my-page_name.md"), "my page name");
+    }
+
+    #[test]
+    fn extract_title_collapses_consecutive_separators_in_file_name() {
+        // Mirrors the TS regex `/[-_]+/g`, which collapses runs of
+        // consecutive separators into a single space rather than replacing
+        // each character individually (which would leave double spaces).
+        let content = "No frontmatter.";
+        assert_eq!(
+            extract_title(content, "my--file__name.md"),
+            "my file name"
+        );
     }
 }
