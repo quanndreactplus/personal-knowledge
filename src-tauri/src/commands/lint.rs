@@ -356,10 +356,21 @@ mod tests {
     }
 
     #[test]
-    fn tokenize_for_suggestion_splits_words_and_expands_cjk() {
+    fn tokenize_for_suggestion_splits_words_by_length() {
         let tokens = tokenize_for_suggestion("Attention Is All You Need");
         assert!(tokens.contains("attention"));
         assert!(tokens.contains("need"));
         assert!(tokens.contains("is")); // "is" has length 2, so the TS rule `token.length >= 2` keeps it
+    }
+
+    #[test]
+    fn tokenize_for_suggestion_expands_cjk_characters() {
+        let tokens = tokenize_for_suggestion("注意力机制");
+        assert!(tokens.contains("注意力机制")); // whole run is kept as a token too
+        assert!(tokens.contains("注"));
+        assert!(tokens.contains("意"));
+        assert!(tokens.contains("力"));
+        assert!(tokens.contains("机"));
+        assert!(tokens.contains("制"));
     }
 }
