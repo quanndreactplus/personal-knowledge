@@ -252,7 +252,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         if (!Array.isArray(args.ids) || args.ids.length === 0) {
           throw new McpError(ErrorCode.InvalidParams, "ids must be a non-empty array")
         }
-        const ids = args.ids.map((id) => String(id))
+        if (!args.ids.every((id) => typeof id === "string")) {
+          throw new McpError(ErrorCode.InvalidParams, "ids must be an array of strings")
+        }
+        const ids = args.ids as string[]
         const result = await client.resolveReviews(projectId(args), {
           ids,
           action: optionalStringArg(args.action),
