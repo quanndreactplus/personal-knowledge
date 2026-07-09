@@ -11,6 +11,7 @@ import {
   LlmWikiApiClient,
   type ApiFileNode,
   type ApiGraphNode,
+  type ApiLintRunResponse,
   type ApiReviewItem,
   type ApiReviewsResponse,
   type ApiSearchResult,
@@ -128,6 +129,46 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         additionalProperties: false,
       },
     },
+    {
+      name: "llm_wiki_run_lint",
+      description: "Trigger a structural lint pass (orphan pages, broken links, pages with no outlinks) for a project and persist the results to disk. Does not run semantic (LLM-based) lint — use the desktop app's Lint tab for that.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          project_id: { type: "string", description: "Project UUID, project path, or 'current'. Defaults to current." },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "llm_wiki_resolve_review",
+      description: "Resolve or reopen a single Review tab item. Marks the item's state only — does not replicate UI side effects like page creation.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          project_id: { type: "string", description: "Project UUID, project path, or 'current'. Defaults to current." },
+          review_id: { type: "string", description: "Review item id, as returned by llm_wiki_reviews." },
+          resolved: { type: "boolean", description: "true to resolve (default), false to reopen." },
+          action: { type: "string", description: "Optional human-readable action label to store on the item, e.g. 'Skip'." },
+        },
+        required: ["review_id"],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: "llm_wiki_bulk_resolve_reviews",
+      description: "Resolve many Review tab items at once by id. Partial success is normal — items not found are reported separately, not treated as an error.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          project_id: { type: "string", description: "Project UUID, project path, or 'current'. Defaults to current." },
+          ids: { type: "array", items: { type: "string" }, description: "Review item ids to resolve." },
+          action: { type: "string", description: "Optional human-readable action label applied to every resolved item." },
+        },
+        required: ["ids"],
+        additionalProperties: false,
+      },
+    },
   ],
 }))
 
@@ -191,6 +232,32 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "llm_wiki_rescan_sources": {
         await assertMcpEnabled()
         return textResult(JSON.stringify(await client.rescan(projectId(args)), null, 2))
+      }
+      case "llm_wiki_run_lint": {
+        await assertMcpEnabled()
+        const result = await client.runLint(projectId(args))
+        return textResult(formatLintItems(result))
+      }
+      case "llm_wiki_resolve_review": {
+        await assertMcpEnabled()
+        const reviewId = stringArg(args.review_id, "review_id")
+        const result = await client.patchReview(projectId(args), reviewId, {
+          resolved: typeof args.resolved === "boolean" ? args.resolved : undefined,
+          action: optionalStringArg(args.action),
+        })
+        return textResult(JSON.stringify(result, null, 2))
+      }
+      case "llm_wiki_bulk_resolve_reviews": {
+        await assertMcpEnabled()
+        if (!Array.isArray(args.ids) || args.ids.length === 0) {
+          throw new McpError(ErrorCode.InvalidParams, "ids must be a non-empty array")
+        }
+        const ids = args.ids.map((id) => String(id))
+        const result = await client.resolveReviews(projectId(args), {
+          ids,
+          action: optionalStringArg(args.action),
+        })
+        return textResult(JSON.stringify(result, null, 2))
       }
       default:
         throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${request.params.name}`)
@@ -332,6 +399,22 @@ function formatReviews(response: ApiReviewsResponse): string {
     lines.push("")
   })
   return lines.join("\n")
+}
+
+function formatLintItems(response: ApiLintRunResponse): string {
+  const { items } = response
+  if (items.length === 0) return "Structural lint found no issues."
+  const lines = ["# Lint results", "", `Count: ${response.count}`, ""]
+  items.forEach((item, index) => {
+    lines.push(`## ${index + 1}. ${item.page} — ${item.type}`)
+    lines.push(`Severity: ${item.severity}`)
+    lines.push(`Detail: ${item.detail}`)
+    if (item.brokenTarget) lines.push(`Broken target: ${item.brokenTarget}`)
+    if (item.suggestedTarget) lines.push(`Suggested target: ${item.suggestedTarget}`)
+    if (item.suggestedSource) lines.push(`Suggested source: ${item.suggestedSource}`)
+    lines.push("")
+  })
+  return lines.join("\n").trimEnd()
 }
 
 function formatReviewOptions(review: ApiReviewItem): string {
