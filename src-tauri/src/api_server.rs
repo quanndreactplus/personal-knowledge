@@ -277,6 +277,9 @@ fn handle_request(
         (&Method::Post, ["projects", project_id, "sources", "rescan"]) => {
             handle_rescan(app, project_id)
         }
+        (&Method::Post, ["projects", project_id, "lint", "run"]) => {
+            handle_run_lint(app, project_id)
+        }
         (&Method::Post, ["projects", project_id, "chat"]) => {
             let _ = project_id;
             err(501, "Chat API is not implemented in the local Rust API server yet. The existing chat/RAG pipeline currently lives in the WebView; expose it after moving the shared chat pipeline behind a backend command.")
@@ -1804,6 +1807,43 @@ fn resolve_link(raw: &str, ids: &BTreeSet<String>) -> Option<String> {
         .cloned()
 }
 
+fn handle_run_lint(app: &AppHandle, project_id: &str) -> ApiResponse {
+    let project = match resolve_project(app, project_id) {
+        Ok(project) => project,
+        Err(e) => return err(404, e),
+    };
+    handle_run_lint_for_project(&project)
+}
+
+fn handle_run_lint_for_project(project: &ProjectEntry) -> ApiResponse {
+    let results = commands::lint::run_structural_lint(&project.path);
+    let created_at = chrono::Utc::now().timestamp_millis();
+    let items: Vec<Value> = results
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let mut obj = serde_json::to_value(r).expect("LintResult always serializes");
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("id".to_string(), json!(format!("lint-{}", i + 1)));
+                map.insert("createdAt".to_string(), json!(created_at));
+            }
+            obj
+        })
+        .collect();
+
+    let lint_json_path = Path::new(&project.path).join(".llm-wiki/lint.json");
+    if let Err(e) = commands::file_sync::write_json(lint_json_path, &items) {
+        return err(500, e);
+    }
+
+    ok(json!({
+        "ok": true,
+        "projectId": project.id,
+        "count": items.len(),
+        "items": items,
+    }))
+}
+
 fn handle_rescan(app: &AppHandle, project_id: &str) -> ApiResponse {
     let project = match resolve_project(app, project_id) {
         Ok(project) => project,
@@ -2497,5 +2537,44 @@ mod tests {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         assert!(!allow_lan_access_missing);
+    }
+
+    #[test]
+    fn handle_run_lint_writes_lint_json_and_returns_items() {
+        let dir = test_project_dir();
+        std::fs::write(
+            dir.join("wiki/attention.md"),
+            "# Attention\nSee [[transfomer]] for the architecture.",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("wiki/transformer.md"),
+            "---\ntitle: Transformer\n---\n# Transformer\nAttention model.",
+        )
+        .unwrap();
+
+        let project = ProjectEntry {
+            id: "test-project".to_string(),
+            name: "Test".to_string(),
+            path: dir.to_string_lossy().to_string(),
+            current: true,
+        };
+
+        let results = commands::lint::run_structural_lint(&project.path);
+        assert!(!results.is_empty(), "fixture should produce at least one lint result");
+
+        let response = handle_run_lint_for_project(&project);
+        assert_eq!(response.status, 200);
+        let count = response.body.get("count").and_then(Value::as_u64).unwrap();
+        assert_eq!(count as usize, results.len());
+
+        let written = std::fs::read_to_string(dir.join(".llm-wiki/lint.json")).unwrap();
+        let parsed: Value = serde_json::from_str(&written).unwrap();
+        let items = parsed.as_array().unwrap();
+        assert_eq!(items.len(), results.len());
+        assert!(items[0].get("id").and_then(Value::as_str).unwrap().starts_with("lint-"));
+        assert!(items[0].get("createdAt").and_then(Value::as_u64).is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

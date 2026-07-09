@@ -1283,7 +1283,7 @@ where
     serde_json::from_str(&text).map_err(|e| format!("Failed to parse '{}': {e}", path.display()))
 }
 
-fn write_json<T: Serialize>(path: PathBuf, value: &T) -> Result<(), String> {
+pub(crate) fn write_json<T: Serialize>(path: PathBuf, value: &T) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create '{}': {e}", parent.display()))?;

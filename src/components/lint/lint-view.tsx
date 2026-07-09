@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   Info,
   RefreshCw,
+  RotateCcw,
   CheckCircle2,
   BrainCircuit,
   Wrench,
@@ -70,6 +71,7 @@ export function LintView() {
   const clearLintItems = useLintStore((s) => s.clearItems)
 
   const [running, setRunning] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
   const [hasRun, setHasRun] = useState(false)
   const [runSemantic, setRunSemantic] = useState(false)
   const [fixingId, setFixingId] = useState<string | null>(null)
@@ -101,6 +103,22 @@ export function LintView() {
       setRunning(false)
     }
   }, [project, llmConfig, running, runSemantic, addLintItems, clearLintItems])
+
+  const handleRefresh = useCallback(async () => {
+    if (!project || refreshing) return
+    setRefreshing(true)
+    try {
+      const { loadLintItems } = await import("@/lib/persist")
+      const loaded = await loadLintItems(project.path)
+      useLintStore.getState().setItems(loaded)
+      setSelectedLintIds(new Set())
+      setHasRun(true)
+    } catch (err) {
+      console.error("Failed to refresh lint items:", err)
+    } finally {
+      setRefreshing(false)
+    }
+  }, [project, refreshing])
 
   async function handleOpenPage(page: string) {
     if (!project) return
@@ -345,6 +363,17 @@ export function LintView() {
             />
             {t("lint.semantic")}
           </label>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={handleRefresh}
+            disabled={refreshing || !project}
+            className="text-xs"
+            title={t("lint.refreshHint")}
+          >
+            <RotateCcw className={`mr-1 h-3 w-3 ${refreshing ? "animate-spin" : ""}`} />
+            {t("lint.refresh")}
+          </Button>
           <Button
             size="sm"
             onClick={handleRunLint}

@@ -161,3 +161,57 @@ test("API errors include status and server message", async () => {
   const client = new LlmWikiApiClient({ fetchImpl })
   await assert.rejects(() => client.projects(), /LLM Wiki API 401: Unauthorized/)
 })
+
+test("runLint posts to the lint run endpoint", async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = []
+  const fetchImpl = async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    calls.push({ url: String(url), init })
+    return new Response(JSON.stringify({
+      ok: true,
+      projectId: "p1",
+      count: 1,
+      items: [{ id: "lint-1", type: "orphan", severity: "info", page: "a.md", detail: "No other pages link to this page.", createdAt: 1 }],
+    }), { status: 200 })
+  }
+
+  const client = new LlmWikiApiClient({ baseUrl: "http://localhost:19828", fetchImpl })
+  const result = await client.runLint("current")
+
+  assert.equal(calls[0]?.url, "http://localhost:19828/api/v1/projects/current/lint/run")
+  assert.equal(calls[0]?.init?.method, "POST")
+  assert.equal(result.count, 1)
+  assert.equal(result.items[0]?.page, "a.md")
+})
+
+test("patchReview sends a PATCH request with resolved/action body", async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = []
+  const fetchImpl = async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    calls.push({ url: String(url), init })
+    return new Response(JSON.stringify({ ok: true, projectId: "p1", reviewId: "r1", resolved: true }), { status: 200 })
+  }
+
+  const client = new LlmWikiApiClient({ baseUrl: "http://localhost:19828", fetchImpl })
+  const result = await client.patchReview("current", "r1", { resolved: true, action: "Skip" })
+
+  assert.equal(calls[0]?.url, "http://localhost:19828/api/v1/projects/current/reviews/r1")
+  assert.equal(calls[0]?.init?.method, "PATCH")
+  assert.deepEqual(JSON.parse(String(calls[0]?.init?.body)), { resolved: true, action: "Skip" })
+  assert.equal(result.resolved, true)
+})
+
+test("resolveReviews posts ids and action to the bulk-resolve endpoint", async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = []
+  const fetchImpl = async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    calls.push({ url: String(url), init })
+    return new Response(JSON.stringify({ ok: true, projectId: "p1", resolved: ["r1"], notFound: ["r2"], count: 1 }), { status: 200 })
+  }
+
+  const client = new LlmWikiApiClient({ baseUrl: "http://localhost:19828", fetchImpl })
+  const result = await client.resolveReviews("current", { ids: ["r1", "r2"], action: "Bulk resolved" })
+
+  assert.equal(calls[0]?.url, "http://localhost:19828/api/v1/projects/current/reviews/resolve")
+  assert.deepEqual(JSON.parse(String(calls[0]?.init?.body)), { ids: ["r1", "r2"], action: "Bulk resolved" })
+  assert.deepEqual(result.resolved, ["r1"])
+  assert.deepEqual(result.notFound, ["r2"])
+  assert.equal(result.count, 1)
+})
