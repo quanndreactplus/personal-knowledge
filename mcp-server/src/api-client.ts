@@ -85,6 +85,37 @@ export interface ApiFilesResponse {
   truncated?: boolean
 }
 
+export interface ApiLintResult {
+  id: string
+  type: string
+  severity: string
+  page: string
+  detail: string
+  brokenTarget?: string
+  suggestedTarget?: string
+  suggestedSource?: string
+  createdAt: number
+}
+
+export interface ApiLintRunResponse {
+  projectId?: string
+  count: number
+  items: ApiLintResult[]
+}
+
+export interface ApiPatchReviewResponse {
+  projectId?: string
+  reviewId: string
+  resolved: boolean
+}
+
+export interface ApiBulkResolveResponse {
+  projectId?: string
+  resolved: string[]
+  notFound: string[]
+  count: number
+}
+
 export interface ApiHealth {
   ok?: boolean
   status?: string
@@ -212,7 +243,43 @@ export class LlmWikiApiClient {
     })
   }
 
-  private async request(path: string, options: { method?: "GET" | "POST"; body?: unknown; auth?: boolean } = {}): Promise<Record<string, unknown>> {
+  async runLint(projectId = "current"): Promise<ApiLintRunResponse> {
+    const json = await this.request(`/projects/${encodeURIComponent(projectId)}/lint/run`, {
+      method: "POST",
+    })
+    return {
+      projectId: typeof json.projectId === "string" ? json.projectId : undefined,
+      count: numberOrUndefined(json.count) ?? 0,
+      items: Array.isArray(json.items) ? json.items.map(parseLintResult) : [],
+    }
+  }
+
+  async patchReview(projectId = "current", reviewId: string, body: { resolved?: boolean; action?: string } = {}): Promise<ApiPatchReviewResponse> {
+    const json = await this.request(`/projects/${encodeURIComponent(projectId)}/reviews/${encodeURIComponent(reviewId)}`, {
+      method: "PATCH",
+      body,
+    })
+    return {
+      projectId: typeof json.projectId === "string" ? json.projectId : undefined,
+      reviewId: typeof json.reviewId === "string" ? json.reviewId : reviewId,
+      resolved: json.resolved === true,
+    }
+  }
+
+  async resolveReviews(projectId = "current", body: { ids: string[]; action?: string }): Promise<ApiBulkResolveResponse> {
+    const json = await this.request(`/projects/${encodeURIComponent(projectId)}/reviews/resolve`, {
+      method: "POST",
+      body,
+    })
+    return {
+      projectId: typeof json.projectId === "string" ? json.projectId : undefined,
+      resolved: stringArray(json.resolved) ?? [],
+      notFound: stringArray(json.notFound) ?? [],
+      count: numberOrUndefined(json.count) ?? 0,
+    }
+  }
+
+  private async request(path: string, options: { method?: "GET" | "POST" | "PATCH"; body?: unknown; auth?: boolean } = {}): Promise<Record<string, unknown>> {
     const url = `${this.baseUrl}${apiPath(path)}`
     const headers: Record<string, string> = { Accept: "application/json" }
     if (options.auth !== false && this.token?.trim()) {
@@ -309,6 +376,21 @@ function parseReviewItem(value: unknown): ApiReviewItem {
     }) : [],
     resolved: obj.resolved === true,
     resolvedAction: typeof obj.resolvedAction === "string" ? obj.resolvedAction : undefined,
+    createdAt: numberOrUndefined(obj.createdAt) ?? 0,
+  }
+}
+
+function parseLintResult(value: unknown): ApiLintResult {
+  const obj = requireObject(value, "lint item")
+  return {
+    id: String(obj.id ?? ""),
+    type: String(obj.type ?? ""),
+    severity: String(obj.severity ?? ""),
+    page: String(obj.page ?? ""),
+    detail: String(obj.detail ?? ""),
+    brokenTarget: typeof obj.brokenTarget === "string" ? obj.brokenTarget : undefined,
+    suggestedTarget: typeof obj.suggestedTarget === "string" ? obj.suggestedTarget : undefined,
+    suggestedSource: typeof obj.suggestedSource === "string" ? obj.suggestedSource : undefined,
     createdAt: numberOrUndefined(obj.createdAt) ?? 0,
   }
 }
