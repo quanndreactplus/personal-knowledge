@@ -347,8 +347,17 @@ pub fn run_structural_lint(project_path: &str) -> Vec<LintResult> {
         return Vec::new();
     }
 
+    // WalkDir yields entries in raw filesystem order, which is OS/filesystem-
+    // dependent and not guaranteed stable across runs. Sort by path up front
+    // (mirroring the sorted `listDirectory` used by the TS reference) so that
+    // `pages` ordering — and therefore slug/inbound bookkeeping, suggestion
+    // tie-breaks, and the final `LintResult` order — is deterministic and
+    // diffable across platforms and runs.
+    let mut entries: Vec<_> = WalkDir::new(&wiki_root).into_iter().filter_map(Result::ok).collect();
+    entries.sort_by(|a, b| a.path().cmp(b.path()));
+
     let mut pages: Vec<PageData> = Vec::new();
-    for entry in WalkDir::new(&wiki_root).into_iter().filter_map(Result::ok) {
+    for entry in entries {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -671,6 +680,30 @@ mod tests {
             .find(|r| r.r#type == "broken-link" && r.broken_target.as_deref() == Some("cat"));
 
         assert!(broken.unwrap().suggested_target.is_none());
+    }
+
+    #[test]
+    fn structural_lint_breaks_related_page_ties_by_sorted_path_order() {
+        // candidate-a.md and candidate-b.md have identical titles/bodies, so
+        // they score identically as a suggested related page for source.md.
+        // Suggestion tie-breaking is "first candidate seen wins" (strict `>`
+        // in suggest_related_page), so the winner depends entirely on the
+        // order `pages` was built in. If run_structural_lint ever stops
+        // sorting the WalkDir entries before building `pages`, this becomes
+        // flaky (filesystem-order-dependent) instead of reliably picking
+        // candidate-a (which sorts first alphabetically).
+        let dir = temp_wiki_dir("tie-break");
+        write_page(&dir, "candidate-a.md", "# Widget\nWidget gadget contraption device.");
+        write_page(&dir, "candidate-b.md", "# Widget\nWidget gadget contraption device.");
+        write_page(&dir, "source.md", "# Source\nWidget gadget contraption device links.");
+
+        let results = run_structural_lint(dir.to_str().unwrap());
+        let orphan = results
+            .iter()
+            .find(|r| r.r#type == "orphan" && r.page == "source.md")
+            .unwrap();
+
+        assert_eq!(orphan.suggested_source.as_deref(), Some("candidate-a.md"));
     }
 
     #[test]
